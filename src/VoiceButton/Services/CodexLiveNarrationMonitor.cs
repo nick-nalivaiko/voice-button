@@ -147,37 +147,48 @@ public sealed class CodexLiveNarrationMonitor(
 
         _missingWindowLogged = false;
 
-        AutomationElementCollection descendants;
+        // Take one fresh snapshot per poll. Never retain live UIA nodes between polls:
+        // completed answers can still receive text without changing their marker.
+        AutomationElement root;
         try
         {
-            descendants = window.Element.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+            root = window.Element.GetUpdatedCache(CreateSnapshotRequest());
         }
         catch
         {
             return null;
         }
 
-        var activeMarkers = FindMarkers(descendants, LooksLikeActiveMarker);
+        var activeMarkers = new List<AutomationElement>();
+        var completedMarkers = new List<AutomationElement>();
+        var tracking = !string.IsNullOrWhiteSpace(_trackedScopeKey);
+        foreach (var element in Descendants(root))
+        {
+            var name = SafeName(element);
+            if (LooksLikeActiveMarker(name))
+            {
+                activeMarkers.Add(element);
+            }
+            else if (tracking && LooksLikeCompletedMarker(name))
+            {
+                completedMarkers.Add(element);
+            }
+        }
+
         if (activeMarkers.Count > 0)
         {
             var marker = FindLatestMarker(activeMarkers);
-            var scope = FindResponseScope(window.Element, marker);
+            var scope = FindResponseScope(root, marker);
             return new LiveExtraction(
                 GetRuntimeKey(scope),
                 ExtractParagraphs(scope, marker),
                 true);
         }
 
-        if (string.IsNullOrWhiteSpace(_trackedScopeKey))
-        {
-            return null;
-        }
-
-        var completedMarkers = FindMarkers(descendants, LooksLikeCompletedMarker);
         for (var index = completedMarkers.Count - 1; index >= 0; index--)
         {
             var marker = completedMarkers[index];
-            var scope = FindResponseScope(window.Element, marker);
+            var scope = FindResponseScope(root, marker);
             var scopeKey = GetRuntimeKey(scope);
             if (string.Equals(scopeKey, _trackedScopeKey, StringComparison.Ordinal))
             {
@@ -343,21 +354,59 @@ public sealed class CodexLiveNarrationMonitor(
         }
     }
 
-    private static List<AutomationElement> FindMarkers(
-        AutomationElementCollection descendants,
-        Func<string, bool> predicate)
+    private static CacheRequest CreateSnapshotRequest()
     {
-        var markers = new List<AutomationElement>();
-        foreach (AutomationElement element in descendants)
+        // Match FindAll(TrueCondition), including non-control text. Cache the
+        // control flag so ancestor navigation can still use control-view semantics.
+        var request = new CacheRequest
         {
-            var name = SafeName(element);
-            if (predicate(name))
-            {
-                markers.Add(element);
-            }
+            TreeScope = TreeScope.Subtree,
+            TreeFilter = Automation.RawViewCondition,
+            AutomationElementMode = AutomationElementMode.None
+        };
+        request.Add(AutomationElement.NameProperty);
+        request.Add(AutomationElement.ControlTypeProperty);
+        request.Add(AutomationElement.BoundingRectangleProperty);
+        request.Add(AutomationElement.IsControlElementProperty);
+        request.Add(AutomationElement.RuntimeIdProperty);
+        return request;
+    }
+
+    private static IEnumerable<AutomationElement> Descendants(AutomationElement root)
+    {
+        // Preserve UIA's depth-first order without recursion or new provider calls.
+        var pending = new Stack<AutomationElement>();
+        PushChildren(root);
+        while (pending.TryPop(out var element))
+        {
+            yield return element;
+            PushChildren(element);
         }
 
-        return markers;
+        void PushChildren(AutomationElement parent)
+        {
+            var children = parent.CachedChildren;
+            if (children is null)
+            {
+                return;
+            }
+
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                pending.Push(children[i]);
+            }
+        }
+    }
+
+    private static AutomationElement? ControlParent(AutomationElement element)
+    {
+        var parent = element.CachedParent;
+        while (parent is not null && !parent.Cached.IsControlElement)
+        {
+            parent = parent.CachedParent;
+        }
+
+        return parent;
     }
 
     private static AutomationElement FindLatestMarker(IReadOnlyList<AutomationElement> markers)
@@ -382,14 +431,14 @@ public sealed class CodexLiveNarrationMonitor(
             AutomationElement? parent;
             try
             {
-                parent = TreeWalker.ControlViewWalker.GetParent(current);
+                parent = ControlParent(current);
             }
             catch
             {
                 break;
             }
 
-            if (parent is null || Automation.Compare(parent, root))
+            if (parent is null || ReferenceEquals(parent, root))
             {
                 break;
             }
@@ -407,7 +456,7 @@ public sealed class CodexLiveNarrationMonitor(
                 && (rootBounds.IsEmpty || bounds.Height <= rootBounds.Height * 0.86))
             {
                 fallback = parent;
-                if (CountTextAfterMarker(parent, marker) > 0)
+                if (HasTextAfterMarker(parent, marker))
                 {
                     return parent;
                 }
@@ -417,38 +466,36 @@ public sealed class CodexLiveNarrationMonitor(
         return fallback;
     }
 
-    private static int CountTextAfterMarker(AutomationElement scope, AutomationElement marker)
+    private static bool HasTextAfterMarker(AutomationElement scope, AutomationElement marker)
     {
-        var elements = FindAllElements(scope);
+        var elements = Descendants(scope);
         var markerSeen = false;
-        var count = 0;
         foreach (AutomationElement element in elements)
         {
             if (!markerSeen)
             {
-                markerSeen = Automation.Compare(element, marker);
+                markerSeen = ReferenceEquals(element, marker);
                 continue;
             }
 
-            var type = SafeControlType(element);
-            if (IsNarrationBoundary(SafeName(element)))
+            var name = SafeName(element);
+            if (IsNarrationBoundary(name))
             {
                 break;
             }
 
-            if (IsLeafTextElement(element, type)
-                && IsNarrationText(SafeName(element)))
+            if (IsLeafTextElement(element, SafeControlType(element)) && IsNarrationText(name))
             {
-                count++;
+                return true;
             }
         }
 
-        return count;
+        return false;
     }
 
     private static List<string> ExtractParagraphs(AutomationElement scope, AutomationElement marker)
     {
-        var elements = FindAllElements(scope);
+        var elements = Descendants(scope);
         var markerSeen = false;
         var markerBounds = SafeBounds(marker);
         var fragments = new List<NarrationFragment>();
@@ -457,7 +504,7 @@ public sealed class CodexLiveNarrationMonitor(
         {
             if (!markerSeen)
             {
-                markerSeen = Automation.Compare(element, marker);
+                markerSeen = ReferenceEquals(element, marker);
                 continue;
             }
 
@@ -521,9 +568,8 @@ public sealed class CodexLiveNarrationMonitor(
 
         try
         {
-            return element.FindFirst(
-                TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)) is null;
+            return element.CachedChildren is not { Count: > 0 }
+                || !Descendants(element).Any(child => SafeControlType(child) == ControlType.Text);
         }
         catch
         {
@@ -579,19 +625,6 @@ public sealed class CodexLiveNarrationMonitor(
             && Math.Abs(left.Height - right.Height) <= 2;
     }
 
-    private static List<AutomationElement> FindAllElements(AutomationElement scope)
-    {
-        try
-        {
-            var elements = scope.FindAll(TreeScope.Descendants, Condition.TrueCondition);
-            return elements.Cast<AutomationElement>().ToList();
-        }
-        catch
-        {
-            return [];
-        }
-    }
-
     private static bool HasExcludedAncestor(AutomationElement element, AutomationElement scope)
     {
         var current = element;
@@ -600,14 +633,14 @@ public sealed class CodexLiveNarrationMonitor(
             AutomationElement? parent;
             try
             {
-                parent = TreeWalker.ControlViewWalker.GetParent(current);
+                parent = ControlParent(current);
             }
             catch
             {
                 return false;
             }
 
-            if (parent is null || Automation.Compare(parent, scope))
+            if (parent is null || ReferenceEquals(parent, scope))
             {
                 return false;
             }
@@ -638,14 +671,14 @@ public sealed class CodexLiveNarrationMonitor(
             AutomationElement? parent;
             try
             {
-                parent = TreeWalker.ControlViewWalker.GetParent(current);
+                parent = ControlParent(current);
             }
             catch
             {
                 break;
             }
 
-            if (parent is null || Automation.Compare(parent, scope))
+            if (parent is null || ReferenceEquals(parent, scope))
             {
                 break;
             }
@@ -905,20 +938,25 @@ public sealed class CodexLiveNarrationMonitor(
     {
         try
         {
-            return string.Join(".", element.GetRuntimeId());
+            if (element.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty) is int[] { Length: > 0 } id)
+            {
+                return string.Join(".", id);
+            }
         }
         catch
         {
-            var bounds = SafeBounds(element);
-            return $"{SafeControlType(element).ProgrammaticName}:{bounds.Left:F0}:{bounds.Top:F0}:{bounds.Width:F0}:{bounds.Height:F0}";
+            // Use the existing geometry fallback for providers without a runtime ID.
         }
+
+        var bounds = SafeBounds(element);
+        return $"{SafeControlType(element).ProgrammaticName}:{bounds.Left:F0}:{bounds.Top:F0}:{bounds.Width:F0}:{bounds.Height:F0}";
     }
 
     private static string SafeName(AutomationElement element)
     {
         try
         {
-            return element.Current.Name ?? string.Empty;
+            return element.Cached.Name ?? string.Empty;
         }
         catch
         {
@@ -930,7 +968,7 @@ public sealed class CodexLiveNarrationMonitor(
     {
         try
         {
-            return element.Current.ControlType;
+            return element.Cached.ControlType;
         }
         catch
         {
@@ -942,7 +980,7 @@ public sealed class CodexLiveNarrationMonitor(
     {
         try
         {
-            return element.Current.BoundingRectangle;
+            return element.Cached.BoundingRectangle;
         }
         catch
         {

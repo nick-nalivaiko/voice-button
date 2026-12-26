@@ -1,7 +1,9 @@
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using VoiceButton.Models;
 
@@ -78,6 +80,11 @@ public sealed class OpenAiSpeechClient(HttpClient httpClient)
             try
             {
                 var body = await response.Content.ReadAsStringAsync(cancellationToken);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests && IsInsufficientQuota(body))
+                {
+                    throw new SpeechQuotaExceededException();
+                }
+
                 throw new InvalidOperationException($"OpenAI TTS вернул {(int)response.StatusCode}: {TrimError(body)}");
             }
             finally
@@ -96,6 +103,28 @@ public sealed class OpenAiSpeechClient(HttpClient httpClient)
             response.Dispose();
             throw;
         }
+    }
+
+    private static bool IsInsufficientQuota(string body)
+    {
+        // Other 429s can be temporary. Do not infer quota from free-form error messages.
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("error", out var error)
+                && error.ValueKind == JsonValueKind.Object
+                && (IsQuotaField(error, "code") || IsQuotaField(error, "type"));
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        static bool IsQuotaField(JsonElement error, string field) =>
+            error.TryGetProperty(field, out var value)
+            && value.ValueKind == JsonValueKind.String
+            && value.ValueEquals("insufficient_quota");
     }
 
     private static bool SupportsInstructions(string model)
@@ -123,6 +152,11 @@ public sealed class OpenAiSpeechClient(HttpClient httpClient)
         [property: JsonPropertyName("response_format")] string ResponseFormat,
         [property: JsonPropertyName("speed")] double Speed,
         [property: JsonPropertyName("stream_format")] string StreamFormat);
+}
+
+internal sealed class SpeechQuotaExceededException()
+    : InvalidOperationException("OpenAI TTS HTTP 429 (insufficient_quota).")
+{
 }
 
 public sealed class OpenAiSpeechStream(HttpResponseMessage response, Stream audioStream) : IAsyncDisposable

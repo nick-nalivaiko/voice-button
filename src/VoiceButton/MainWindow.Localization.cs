@@ -206,6 +206,13 @@ public partial class MainWindow
         ["AccentHint"] = new[] { "Автосохранение включено.", "Автозбереження увімкнено.", "Auto-save is on." },
         ["Ready"] = new[] { "Готово", "Готово", "Ready" },
         ["ReadyDetail"] = new[] { "{0} озвучит последний ответ.", "{0} озвучить останню відповідь.", "{0} speaks the latest answer." },
+        ["SpeechQuotaTitle"] = new[] { "Нет квоты OpenAI API", "Немає квоти OpenAI API", "OpenAI API quota exceeded" },
+        ["SpeechQuotaDetail"] = new[]
+        {
+            "OpenAI отклонил озвучку (429, insufficient_quota). Проверь баланс и лимиты API. Когда квота станет доступна, запусти озвучку снова.",
+            "OpenAI відхилив озвучення (429, insufficient_quota). Перевір баланс і ліміти API. Коли квота стане доступною, запусти озвучення знову.",
+            "OpenAI rejected speech synthesis (429, insufficient_quota). Check your API balance and limits. Try again when quota is available."
+        },
         ["KeyConnected"] = new[] { "Ключ подключен", "Ключ підключено", "Key connected" },
         ["KeyConnectedDetail"] = new[] { "OpenAI API key найден и готов к озвучке.", "OpenAI API key знайдено і готовий до озвучення.", "OpenAI API key was found and is ready for speech." },
         ["KeyMissing"] = new[] { "Ключ не задан", "Ключ не задано", "Key missing" },

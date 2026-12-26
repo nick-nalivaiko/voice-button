@@ -24,7 +24,6 @@ public partial class MainWindow : Window
     private const string CodexMicHotkeyId = "CodexMic";
     private const string SendVoiceHotkeyId = "SendVoice";
     private const string ToggleLiveNarrationHotkeyId = "ToggleLiveNarration";
-    private const int SpeechChunkMaxAttempts = 3;
     private const int MaxLiveNarrationHistoryEntries = 20;
     private const int MaxLiveNarrationQueueEntries = 50;
     private const long MemoryWarningBytes = 1L * 1024 * 1024 * 1024;
@@ -69,6 +68,7 @@ public partial class MainWindow : Window
     private bool _currentRunIsLiveNarration;
     private bool _isReplacingLatest;
     private TrayIconService? _trayIconService;
+    private DateTime _lastQuotaNotificationUtc;
     private FloatingButtonWindow? _floatingButtonWindow;
     private bool _exitRequested;
     private bool _isInitializing = true;
@@ -1553,8 +1553,7 @@ public partial class MainWindow : Window
                 }
                 catch (Exception ex)
                 {
-                    _diagnosticsLog.Error("Codex live narration playback", ex);
-                    SetStatus(Tr("Error"), ex.Message, "#F25F5C", busy: false);
+                    ShowSpeechError(ex, "Codex live narration playback");
                 }
                 finally
                 {
@@ -1690,8 +1689,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            _diagnosticsLog.Error("Codex live narration navigation", ex);
-            SetStatus(Tr("Error"), ex.Message, "#F25F5C", busy: false);
+            ShowSpeechError(ex, "Codex live narration navigation");
         }
         finally
         {
@@ -2109,8 +2107,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            _diagnosticsLog.Error("Completed answer speech", ex);
-            SetStatus("Ошибка", ex.Message, "#F25F5C", busy: false);
+            ShowSpeechError(ex, "Completed answer speech");
         }
         finally
         {
@@ -2235,7 +2232,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetStatus("Ошибка", ex.Message, "#F25F5C", busy: false);
+            ShowSpeechError(ex);
         }
         finally
         {
@@ -2274,11 +2271,38 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetStatus("Ошибка", ex.Message, "#F25F5C", busy: false);
+            ShowSpeechError(ex);
         }
         finally
         {
             FinishRun();
+        }
+    }
+
+    private void ShowSpeechError(Exception error, string? logArea = null)
+    {
+        if (error is not SpeechQuotaExceededException)
+        {
+            if (logArea is not null)
+            {
+                _diagnosticsLog.Error(logArea, error);
+            }
+
+            SetStatus(Tr("Error"), error.Message, "#F25F5C", busy: false);
+            return;
+        }
+
+        _diagnosticsLog.Info("Speech pipeline", "state=failed, http=429, code=insufficient_quota");
+        var title = Tr("SpeechQuotaTitle");
+        var detail = Tr("SpeechQuotaDetail");
+        SetStatus(title, detail, "#F25F5C", busy: false);
+
+        // Hotkeys and the floating speaker work even when the settings window is hidden.
+        var now = DateTime.UtcNow;
+        if (!IsActive && (!_currentRunIsLiveNarration || now - _lastQuotaNotificationUtc >= TimeSpan.FromMinutes(1)))
+        {
+            _lastQuotaNotificationUtc = now;
+            _trayIconService?.ShowWarning(title, detail);
         }
     }
 
@@ -2344,7 +2368,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task PlaySpeechChunkWithRetryAsync(
+    private Task PlaySpeechChunkWithRetryAsync(
         string chunk,
         int index,
         int chunkCount,
@@ -2352,11 +2376,10 @@ public partial class MainWindow : Window
         CancellationToken cancellationToken,
         string? instructionsOverride)
     {
-        for (var attempt = 1; attempt <= SpeechChunkMaxAttempts; attempt++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
+        return SpeechChunkRetry.RunAsync(
+            index + 1,
+            chunkCount,
+            async attempt =>
             {
                 _diagnosticsLog.Info(
                     "Speech chunk",
@@ -2394,35 +2417,25 @@ public partial class MainWindow : Window
                 _diagnosticsLog.Info(
                     "Speech chunk",
                     $"chunk={index + 1}/{chunkCount}, chars={chunk.Length}, attempt={attempt}, capturedBytes={capturedBytes}, state=completed");
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (attempt < SpeechChunkMaxAttempts)
+            },
+            (attempt, ex) =>
             {
                 _diagnosticsLog.Error(
                     $"Speech chunk {index + 1}/{chunkCount} attempt {attempt}",
                     ex);
+                if (attempt == SpeechChunkRetry.MaxAttempts)
+                {
+                    return;
+                }
+
                 _audioPlaybackService.Cancel();
                 SetStatus(
                     "Повторяю часть аудио",
-                    $"{index + 1}/{chunkCount}, попытка {attempt + 1}/{SpeechChunkMaxAttempts}",
+                    $"{index + 1}/{chunkCount}, попытка {attempt + 1}/{SpeechChunkRetry.MaxAttempts}",
                     "#F9C74F",
                     busy: true);
-                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                _diagnosticsLog.Error(
-                    $"Speech chunk {index + 1}/{chunkCount} attempt {attempt}",
-                    ex);
-                throw new InvalidOperationException(
-                    $"Не удалось озвучить часть {index + 1} из {chunkCount} после {SpeechChunkMaxAttempts} попыток.",
-                    ex);
-            }
-        }
+            },
+            cancellationToken);
     }
 
     private async Task<OpenAiSpeechStream> CreateSpeechStreamWithTimeoutAsync(

@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net;
 using NAudio.Wave;
+using VoiceButton.Models;
 using VoiceButton.Services;
 
 const int pcmCycles = 200;
@@ -40,6 +42,7 @@ TestHighPassResponse(format);
 TestNoxAddressing();
 TestSpeechListSanitization();
 TestMicrophoneRetryDetection();
+await TestSpeechQuotaAsync();
 
 var testRoot = Path.Combine(Path.GetTempPath(), "VoiceButton", "smoke", Guid.NewGuid().ToString("N"));
 try
@@ -57,6 +60,92 @@ finally
 
 Console.WriteLine(
     $"PASS: {pcmCycles} PCM sessions, memory growth {memoryGrowth / 1024d / 1024d:F1} MiB, 100 Hz high-pass response, Nox routing, microphone retry detection, list speech, temp cleanup and bounded MP3 cache verified.");
+
+static async Task TestSpeechQuotaAsync()
+{
+    // This standalone test process uses a dummy token and an in-memory handler only.
+    Environment.SetEnvironmentVariable("OPENAI_API_KEY", "synthetic-smoke-test", EnvironmentVariableTarget.Process);
+    const string byCode = """{"error":{"code":"insufficient_quota","message":"synthetic-private-detail"}}""";
+    const string byType = """{"error":{"type":"insufficient_quota","code":null}}""";
+    const string temporary = """{"error":{"code":"rate_limit_exceeded","message":"not insufficient_quota"}}""";
+    var handler = new SpeechResponseHandler();
+    using var http = new HttpClient(handler);
+    var client = new OpenAiSpeechClient(http);
+    var retries = 0;
+
+    Task SpeakAsync() => SpeechChunkRetry.RunAsync(1, 2, async _ =>
+    {
+        await using var audio = await client.CreateSpeechStreamAsync(
+            "Synthetic text", new VoiceButtonSettings(), CancellationToken.None);
+    }, (_, _) => retries++, CancellationToken.None);
+
+    foreach (var body in new[] { byCode, byType })
+    {
+        var before = handler.Requests;
+        handler.Errors.Enqueue((HttpStatusCode.TooManyRequests, body));
+        try
+        {
+            await SpeakAsync();
+            throw new InvalidOperationException("Quota error was swallowed or retried.");
+        }
+        catch (SpeechQuotaExceededException ex)
+        {
+            Require(handler.Requests == before + 1 && retries == 0, "Quota denial was retried.");
+            Require(!ex.ToString().Contains("synthetic-private-detail"), "Provider detail leaked into quota error.");
+        }
+
+        await SpeakAsync();
+        Require(handler.Requests == before + 2, "A manual request after quota recovery was blocked.");
+    }
+
+    foreach (var response in new[]
+    {
+        (HttpStatusCode.TooManyRequests, temporary),
+        (HttpStatusCode.TooManyRequests, "not JSON"),
+        (HttpStatusCode.ServiceUnavailable, byCode)
+    })
+    {
+        var before = handler.Requests;
+        handler.Errors.Enqueue(response);
+        await SpeakAsync();
+        Require(handler.Requests == before + 2, "Transient speech failure did not recover on retry.");
+    }
+
+    var attemptsBeforeFailure = handler.Requests;
+    for (var i = 0; i < 3; i++)
+    {
+        handler.Errors.Enqueue((HttpStatusCode.ServiceUnavailable, "unavailable"));
+    }
+
+    try
+    {
+        await SpeakAsync();
+        throw new InvalidOperationException("Repeated transient errors did not stop.");
+    }
+    catch (InvalidOperationException ex) when (ex.InnerException is InvalidOperationException)
+    {
+        Require(handler.Requests == attemptsBeforeFailure + 3 && handler.Errors.Count == 0,
+            "Speech retries exceeded or missed the three-attempt limit.");
+    }
+
+    var failuresBeforeCancel = retries;
+    var calls = 0;
+    try
+    {
+        await SpeechChunkRetry.RunAsync(1, 1, _ =>
+        {
+            calls++;
+            throw new OperationCanceledException();
+        }, (_, _) => retries++, CancellationToken.None);
+        throw new InvalidOperationException("Speech cancellation was swallowed.");
+    }
+    catch (OperationCanceledException)
+    {
+        Require(calls == 1 && retries == failuresBeforeCancel, "Speech cancellation triggered a retry.");
+    }
+
+    Console.WriteLine("PASS: TTS quota by code/type, one attempt, manual recovery, transient retries and cancellation.");
+}
 
 static void TestMicrophoneRetryDetection()
 {
@@ -237,5 +326,20 @@ static void Require(bool condition, string message)
     if (!condition)
     {
         throw new InvalidOperationException(message);
+    }
+}
+
+sealed class SpeechResponseHandler : HttpMessageHandler
+{
+    public Queue<(HttpStatusCode Status, string Body)> Errors { get; } = new();
+    public int Requests { get; private set; }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Requests++;
+        return Task.FromResult(Errors.TryDequeue(out var error)
+            ? new HttpResponseMessage(error.Status) { Content = new StringContent(error.Body) }
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) });
     }
 }

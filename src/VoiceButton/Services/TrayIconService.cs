@@ -39,6 +39,11 @@ public sealed class TrayIconService : IDisposable
         _notifyIcon.DoubleClick += (_, _) => show();
     }
 
+    public void ShowWarning(string title, string detail)
+    {
+        _notifyIcon.ShowBalloonTip(8000, title, detail, Forms.ToolTipIcon.Warning);
+    }
+
     public void Dispose()
     {
         _notifyIcon.Visible = false;
